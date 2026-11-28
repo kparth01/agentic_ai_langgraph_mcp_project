@@ -493,10 +493,6 @@ The same config is reused when the HITL loop resumes the graph after an approval
 ### Switch LLM
 
 ```python
-# Anthropic Claude
-from langchain_anthropic import ChatAnthropic
-model = ChatAnthropic(model="claude-opus-4-6")
-
 # Local Ollama
 from langchain_ollama import ChatOllama
 model = ChatOllama(model="llama3.2")
