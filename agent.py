@@ -20,6 +20,9 @@ import sys
 import asyncio
 from pathlib import Path
 
+from colorama import Fore, Style, init
+from dotenv import load_dotenv
+
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.memory import MemorySaver
@@ -27,12 +30,27 @@ from langgraph.graph import StateGraph, MessagesState, START
 from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_openai import ChatOpenAI
 
+init(autoreset=True, strip=not sys.stdout.isatty() or "NO_COLOR" in os.environ)
+
+
+def styled(text: str, color: str = Fore.CYAN, *, bold: bool = False) -> str:
+    """Color console text and reset before subsequent output or user input."""
+    return f"{color}{Style.BRIGHT if bold else ''}{text}{Style.RESET_ALL}"
+
+
+def print_header(title: str, width: int = 60, color: str = Fore.CYAN):
+    print(styled("=" * width, color))
+    print(styled(f"  {title}", color, bold=True))
+    print(styled("=" * width, color))
+
+
 PROJECT_ROOT = Path(__file__).parent.resolve()
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
 NOTES_SERVER = str(PROJECT_ROOT / "mcp_servers" / "notes_server.py")
 CALC_SERVER  = str(PROJECT_ROOT / "mcp_servers" / "calculator_server.py")
 
-LLM_MODEL       = os.getenv("LLM_MODEL", "gpt-4o-mini")
-LLM_TEMPERATURE = 0.7
+LLM_MODEL = os.getenv("LLM_MODEL", "gpt-5-mini")
 
 SYSTEM_PROMPT = """You are a helpful AI assistant with access to two sets of tools:
 
@@ -56,6 +74,40 @@ If a tool call was denied by the user, acknowledge it and answer with what you k
 Format your responses clearly with markdown when appropriate.
 """
 
+def make_opik_tracer(graph):
+    """
+    Create an Opik tracer for the compiled graph, or None if Opik is disabled
+    or not installed. Set OPIK_ENABLED=false in .env to turn tracing off.
+    """
+    if os.getenv("OPIK_ENABLED", "true").lower() in ("0", "false", "no"):
+        return None
+    try:
+        from opik.integrations.langchain import OpikTracer
+    except ImportError:
+        print(styled("Opik not installed - tracing disabled (pip install opik).", Fore.YELLOW))
+        return None
+
+    project = os.getenv("OPIK_PROJECT_NAME", "langgraph-mcp-agent")
+    print(styled(f"Opik tracing enabled (project: {project})", Fore.GREEN))
+    return OpikTracer(
+        graph=graph.get_graph(xray=True),  # draws the graph in the Opik UI
+        project_name=project,
+        tags=["langgraph", "mcp"],
+    )
+
+
+def run_config(tracer, thread_id: str | None = None) -> dict:
+    """Build a LangGraph run config with the Opik tracer attached."""
+    config: dict = {}
+    if thread_id:
+        config["configurable"] = {"thread_id": thread_id}
+        # Opik groups traces with the same metadata thread_id into one conversation.
+        config["metadata"] = {"thread_id": thread_id}
+    if tracer:
+        config["callbacks"] = [tracer]
+    return config
+
+
 MCP_CONFIG = {
     "notes": {
         "command": sys.executable,
@@ -78,11 +130,11 @@ async def build_agent(client: MultiServerMCPClient, checkpointer=None):
     which pauses the graph before every tool execution for human review.
     """
     tools = await client.get_tools()
-    print(f"\nLoaded {len(tools)} tools from MCP servers:")
+    print(styled(f"\nLoaded {len(tools)} tools from MCP servers:", bold=True))
     for tool in tools:
-        print(f"  - {tool.name}: {tool.description[:60]}...")
+        print(f"  - {styled(tool.name)}: {tool.description[:60]}...")
 
-    model = ChatOpenAI(model=LLM_MODEL, temperature=LLM_TEMPERATURE)
+    model = ChatOpenAI(model=LLM_MODEL)
 
     def call_model(state: MessagesState):
         messages = [{"role": "system", "content": SYSTEM_PROMPT}] + state["messages"]
@@ -122,17 +174,17 @@ async def handle_hitl_loop(graph, config: dict) -> tuple[list[str], list[str]]:
         last_msg      = state.values["messages"][-1]
         pending_calls = last_msg.tool_calls
 
-        print("\n" + "-" * 50)
-        print("  [Human Review] Agent wants to call:")
+        print()
+        print_header("[Human Review] Agent wants to call:", 50, Fore.YELLOW)
         for tc in pending_calls:
             args_str = (
                 ", ".join(f"{k}={repr(v)}" for k, v in tc["args"].items())
                 if tc["args"] else "no args"
             )
-            print(f"    - {tc['name']}({args_str})")
-        print("-" * 50)
+            print(styled(f"    - {tc['name']}({args_str})", Fore.YELLOW))
+        print(styled("-" * 50, Fore.YELLOW))
 
-        decision = input("  Approve? (y/n): ").strip().lower()
+        decision = input(styled("  Approve? (y/n): ", Fore.YELLOW, bold=True)).strip().lower()
 
         if decision == "y":
             for tc in pending_calls:
@@ -184,23 +236,22 @@ async def handle_hitl_loop(graph, config: dict) -> tuple[list[str], list[str]]:
 
 
 async def run_interactive_chat():
-    print("=" * 60)
-    print("  LangGraph + MCP Agent  |  Human-in-the-Loop enabled")
-    print("=" * 60)
+    print_header("LangGraph + MCP Agent  |  Human-in-the-Loop enabled")
     print(f"\nNotes directory : {PROJECT_ROOT / 'notes'}")
     print(f"LLM Model       : {LLM_MODEL}")
-    print("\nConnecting to MCP servers...")
+    print(styled("\nConnecting to MCP servers..."))
 
     client      = MultiServerMCPClient(MCP_CONFIG)
     checkpointer = MemorySaver()
     graph       = await build_agent(client, checkpointer)
+    tracer      = make_opik_tracer(graph)
 
-    print("\n" + "-" * 60)
-    print("Agent ready! Type your questions below.")
+    print()
+    print_header("Agent ready! Type your questions below.", color=Fore.GREEN)
     print("  help   - example questions")
     print("  clear  - reset conversation")
     print("  quit   - exit")
-    print("-" * 60)
+    print(styled("-" * 60))
 
     # Each session gets a unique thread_id so the checkpointer stores it separately.
     # Incrementing session_id on 'clear' effectively starts a fresh conversation.
@@ -208,25 +259,25 @@ async def run_interactive_chat():
 
     while True:
         try:
-            user_input = input("\nYou: ").strip()
+            user_input = input(styled("\nYou: ", Fore.BLUE, bold=True)).strip()
         except (EOFError, KeyboardInterrupt):
-            print("\nGoodbye!")
+            print(styled("\nGoodbye!"))
             break
 
         if not user_input:
             continue
         if user_input.lower() in ("quit", "exit", "q"):
-            print("\nGoodbye!")
+            print(styled("\nGoodbye!"))
             break
         if user_input.lower() == "help":
             print_help()
             continue
         if user_input.lower() == "clear":
             session_id += 1
-            print("Conversation cleared.")
+            print(styled("Conversation cleared.", Fore.GREEN))
             continue
 
-        config = {"configurable": {"thread_id": f"session-{session_id}"}}
+        config = run_config(tracer, f"session-{session_id}")
 
         try:
             # Pass only the new user message.
@@ -239,21 +290,22 @@ async def run_interactive_chat():
             approved, denied = await handle_hitl_loop(graph, config)
 
             final_msg = graph.get_state(config).values["messages"][-1]
-            print(f"\nAgent: {final_msg.content}")
+            print(styled("\nAgent:", Fore.GREEN, bold=True))
+            print(styled(str(final_msg.content), Fore.GREEN))
 
             if approved:
-                print(f"\n  Approved : {', '.join(approved)}")
+                print(styled(f"\n  Approved : {', '.join(approved)}", Fore.GREEN))
             if denied:
-                print(f"  Denied   : {', '.join(denied)}")
+                print(styled(f"  Denied   : {', '.join(denied)}", Fore.YELLOW))
 
         except Exception as e:
-            print(f"\nError: {e}")
+            print(styled(f"\nError: {e}", Fore.RED, bold=True))
 
 
 def print_help():
-    print("""
-Example Questions
------------------
+    print()
+    print_header("Example Questions")
+    help_text = """
 
 Notes:
   "What notes do I have?"
@@ -280,30 +332,41 @@ Commands:
   clear  - Reset conversation memory
   help   - Show this help
   quit   - Exit
-""")
+"""
+    for line in help_text.splitlines():
+        print(styled(line, bold=True) if line.endswith(":") else line)
 
 
 async def run_single_query(query: str):
     """Single query mode — no HITL, no checkpointer."""
-    print(f"\nQuery: {query}\n")
+    print(styled(f"\nQuery: {query}\n", Fore.BLUE, bold=True))
 
     client = MultiServerMCPClient(MCP_CONFIG)
     graph  = await build_agent(client)
+    tracer = make_opik_tracer(graph)
 
-    result = await graph.ainvoke({"messages": [{"role": "user", "content": query}]})
+    result = await graph.ainvoke(
+        {"messages": [{"role": "user", "content": query}]},
+        config=run_config(tracer),
+    )
 
-    print(f"\nResponse:\n{result['messages'][-1].content}")
+    if tracer:
+        tracer.flush()  # make sure traces are sent before the process exits
+
+    print()
+    print_header("Response", color=Fore.GREEN)
+    print(styled(str(result['messages'][-1].content), Fore.GREEN))
 
     for msg in result["messages"]:
         if hasattr(msg, "tool_calls") and msg.tool_calls:
             for tc in msg.tool_calls:
-                print(f"\nTool called: {tc['name']}({tc['args']})")
+                print(styled(f"\nTool called: {tc['name']}({tc['args']})"))
 
 
 if __name__ == "__main__":
     if not os.getenv("OPENAI_API_KEY"):
-        print("Error: OPENAI_API_KEY environment variable not set.")
-        print("  Run: export OPENAI_API_KEY=your_key_here")
+        print(styled("Error: OPENAI_API_KEY is not set in .env or the environment.", Fore.RED, bold=True))
+        print(f"  Add OPENAI_API_KEY=your_key_here to {PROJECT_ROOT / '.env'}")
         sys.exit(1)
 
     if "--query" in sys.argv:

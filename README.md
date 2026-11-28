@@ -18,7 +18,8 @@ A LangGraph ReAct agent that connects to two local MCP (Model Context Protocol) 
    - [Conversation Memory](#conversation-memory)
 6. [Example Interactions](#example-interactions)
 7. [Human-in-the-Loop](#human-in-the-loop)
-8. [Extending the Project](#extending-the-project)
+8. [Observability with Opik](#observability-with-opik)
+9. [Extending the Project](#extending-the-project)
 
 ---
 
@@ -52,9 +53,29 @@ langgraph-mcp-project/
 
 ### Step 1: Install Dependencies
 
+Create a virtual environment using Python 3.11 or higher, then activate it:
+
 ```bash
-pip install -r requirements.txt
+# macOS / Linux (use an installed Python 3.11+ interpreter)
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Windows PowerShell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
 ```
+
+Install with the activated environment's Python:
+
+```bash
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install --only-binary=cryptography -r requirements.txt
+```
+
+The `--only-binary=cryptography` option uses a prebuilt wheel and avoids a
+local Rust/OpenSSL build. If pip reports no matching distribution, check
+`python --version` and use a supported Python version and platform with an
+available wheel. See the [cryptography installation guide](https://cryptography.io/en/stable/installation/).
 
 If you already have an older LangChain ecosystem installed, upgrade to the 1.x versions:
 
@@ -65,12 +86,14 @@ pip install "langgraph>=1.0.0" "langchain-openai>=1.0.0" "langchain>=1.0.0" "lan
 ### Step 2: Configure Your API Key
 
 The project reads the key from a `.env` file or environment variable.
+The `.env` file is loaded from the project directory, even when launched from
+another directory. Existing environment variables take precedence.
 
 **Option A — .env file** (recommended):
 
 ```
 OPENAI_API_KEY=sk-your-key-here
-LLM_MODEL=gpt-4o-mini
+LLM_MODEL=gpt-5-mini
 ```
 
 **Option B — Environment variable**:
@@ -379,6 +402,84 @@ graph.invoke(Command(resume="User cancelled this tool call"), config=config)
 ### Current state of this project
 
 The current code does not include a checkpointer, so HITL is not active. Adding it requires modifying only `build_agent()` in `agent.py` and updating the chat loop in `run_interactive_chat()` to handle the interrupt/resume cycle. The MCP servers and graph structure do not need to change.
+
+---
+
+## Observability with Opik
+
+The agent can send traces to [Opik](https://www.comet.com/docs/opik/) so you can inspect every LLM call, tool call, token count, latency and cost. Tracing is optional: if Opik is not installed or is disabled, the agent runs as normal.
+
+### What gets traced
+
+| In Opik | What it shows |
+|---|---|
+| **Trace** | One per user question, with the full graph run |
+| **Spans** | One per graph node (`call_model`, `tools`), plus nested LLM and MCP tool calls |
+| **LLM calls** | Prompt, response, token usage, latency, cost |
+| **Tool calls** | Tool name, arguments and result for each MCP tool |
+| **Threads** | Each chat session (`session-0`, `session-1`, ...) is grouped as one conversation. Typing `clear` starts a new thread |
+| **Graph view** | The LangGraph diagram, drawn in the trace view |
+
+### Setup
+
+1. **Start Opik** (self-hosted example; see the [Opik docs](https://www.comet.com/docs/opik/self-host/overview) for options):
+
+   ```bash
+   git clone https://github.com/comet-ml/opik.git
+   cd opik
+   ./opik.sh
+   ```
+
+   The UI is then available at http://localhost:5173.
+
+2. **Install the dependency** (already listed in `requirements.txt`):
+
+   ```bash
+   python -m pip install opik
+   ```
+
+3. **Add the Opik settings to your `.env`:**
+
+   ```env
+   OPIK_URL_OVERRIDE=http://localhost:5173/api
+   OPIK_PROJECT_NAME=langgraph-mcp-agent
+   OPIK_WORKSPACE=default
+   OPIK_ENABLED=true
+   ```
+
+   For Opik Cloud, set `OPIK_API_KEY` and `OPIK_WORKSPACE` instead of `OPIK_URL_OVERRIDE`.
+
+4. **Run the agent** and ask something:
+
+   ```bash
+   python -X utf8 agent.py --query "What is 15% of 250?"
+   ```
+
+   You should see `Opik tracing enabled (project: langgraph-mcp-agent)` on startup. Open the Opik UI and select the `langgraph-mcp-agent` project to see the trace.
+
+### Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPIK_ENABLED` | `true` | Set to `false` to turn tracing off |
+| `OPIK_PROJECT_NAME` | `langgraph-mcp-agent` | Project the traces are logged to |
+| `OPIK_URL_OVERRIDE` | none | Opik API URL for self-hosted setups |
+| `OPIK_WORKSPACE` | `default` | Opik workspace |
+| `OPIK_API_KEY` | none | Only needed for Opik Cloud |
+
+### How it works
+
+Two helpers in `agent.py` handle the integration:
+
+- `make_opik_tracer(graph)` creates an `OpikTracer` from the compiled graph, or returns `None` if tracing is disabled or `opik` is missing.
+- `run_config(tracer, thread_id)` builds the LangGraph run config. It adds the tracer as a callback and sets `thread_id` in the metadata so Opik groups the turns of a chat session.
+
+The same config is reused when the HITL loop resumes the graph after an approval, so the steps after an approval are traced too. Resuming a paused graph may show up as a separate trace, but it shares the same `thread_id`, so both appear in the same thread.
+
+### Notes
+
+- Tools you **deny** in the HITL prompt never run, so they have no tool span. The "Action blocked" reply is injected directly and also has no LLM span.
+- In `--query` mode the tracer is flushed before the process exits, so short runs are not lost.
 
 ---
 
